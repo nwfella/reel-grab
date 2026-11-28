@@ -325,6 +325,13 @@ FINAL_RE = re.compile(
     r"\[(?:download|ExtractAudio|Merger|FixupM3u8|FixupM4a|VideoConvertor)\]"
     r"\s+(?:Destination:\s*|Merging formats into\s+)\"?(?P<path>.+?)\"?\s*$")
 ALREADY_RE = re.compile(r"\[download\] (?P<path>.+) has already been downloaded")
+# Post-download phases emit no percentage at all: a 2-hour mp3 encode is minutes of silence,
+# which is why a job needs a phase and an elapsed clock, not just a number.
+PHASE_RE = [
+    ("extract", re.compile(r"\[ExtractAudio\]")),
+    ("merge", re.compile(r"\[Merger\]")),
+    ("post", re.compile(r"\[(?:FixupM4a|FixupM3u8|VideoConvertor|Metadata|MoveFiles|EmbedThumbnail)\]")),
+]
 FORMATS_RE = re.compile(r"Downloading (\d+) format\(s\)")
 ITEM_RE = re.compile(r"Downloading item (\d+) of (\d+)")
 
@@ -340,6 +347,8 @@ class Job:
         self.speed = ""
         self.eta = ""
         self.file = ""
+        self.phase = ""          # "" | extract | merge | post  (all silent in yt-dlp output)
+        self.started = 0.0
         self.error = ""
         self.lines: queue.Queue = queue.Queue()
         self.proc: subprocess.Popen | None = None
@@ -358,6 +367,7 @@ class Job:
             self.item_idx, self.items_total = int(m.group(1)), max(1, int(m.group(2)))
         if DEST_RE.search(line):
             self.files_started += 1
+            self.phase = ""          # a fresh stream download is starting
         m = FINAL_RE.search(line) or ALREADY_RE.search(line)
         if m:
             self.file = m.group("path").strip().strip('"')
@@ -369,10 +379,19 @@ class Job:
             frac = (done + cur / 100.0) / max(1, self.files_total)
             overall = ((self.item_idx - 1) + frac) / max(1, self.items_total)
             self.pct = round(min(100.0, overall * 100.0), 1)
+        for name, rx in PHASE_RE:
+            if rx.search(line):
+                # The stream download is done; from here yt-dlp prints phases, not percentages.
+                self.phase, self.pct = name, 100.0
+                self.speed = self.eta = ""
+                break
 
     def public(self) -> dict:
         return {"id": self.id, "url": self.url, "title": self.title, "status": self.status,
                 "pct": self.pct, "speed": self.speed, "eta": self.eta, "file": self.file,
+                "phase": self.phase,
+                "elapsed": int(time.time() - self.started) if self.started else 0,
+                "afmt": self.opts.get("audio_format", ""),
                 "error": self.error, "mode": self.opts.get("mode", "video"),
                 "height": self.opts.get("height"), "outdir": self.opts.get("outdir", ""),
                 "lines": list(self.lines.queue)[-12:]}
@@ -453,6 +472,7 @@ class Jobs:
 
     def _run(self, job: Job) -> None:
         job.status = "running"
+        job.started = time.time()
         cmd = self.engine_args(job)
         self.engine.note(f"job {job.id}: " + " ".join(cmd[:6]) + " ...")
         env = dict(os.environ)
@@ -585,6 +605,9 @@ button.sm{padding:6px 10px;font-size:12px}
 margin:8px 0 6px}
 .bar i{display:block;height:100%;background:var(--acc);width:0;transition:width .25s ease}
 .bar.err i{background:var(--err)}
+/* extract/merge emit no percentage at all: sweep the bar so a long encode looks alive */
+.bar.ind i{width:35%!important;transition:none;animation:sweep 1.15s linear infinite}
+@keyframes sweep{0%{margin-left:-35%}100%{margin-left:100%}}
 .job{border-top:1px solid var(--line);padding:12px 0}
 .job:first-child{border-top:0}
 .job .top{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
@@ -825,17 +848,22 @@ $('dlBtn').onclick=async()=>{
   catch(e){$('err').textContent=e.message;}
   finally{$('dlBtn').disabled=false;}
 };
-/* One place decides how a job reads. A job resolving formats sits at 0% with no speed for
-   ~20s; rendering that as "0%" is what made a working download look hung. */
+function fmtDur(s){s=Math.max(0,s|0);return s<60?s+'s':Math.floor(s/60)+'m '+(s%60)+'s';}
+/* One place decides how a job reads. yt-dlp prints no percentage while it extracts or merges -
+   a 2-hour mp3 encode is minutes of silence - so those phases get named and timed instead. */
 function jobLabel(j){
   const p=Math.min(100,j.pct||0);
+  const el=j.elapsed?' \u00b7 '+fmtDur(j.elapsed):'';
   if(j.status==='done')return 'done';
   if(j.status==='error')return 'error';
   if(j.status==='canceled')return 'canceled';
   if(j.status==='queued')return 'queued';
-  if(p<=0&&!j.speed)return 'preparing\u2026 (resolving formats)';
-  if(p>=100)return 'finishing\u2026 (muxing)';
-  return p.toFixed(0)+'%'+(j.speed?' '+j.speed:'')+(j.eta?' ETA '+j.eta:'');
+  if(j.phase==='extract')return 'converting to '+(j.afmt||'audio')+'\u2026'+el;
+  if(j.phase==='merge')return 'merging streams\u2026'+el;
+  if(j.phase==='post')return 'finalising\u2026'+el;
+  if(p<=0&&!j.speed)return 'preparing\u2026 (resolving formats)'+el;
+  if(p>=100)return 'finishing\u2026'+el;
+  return p.toFixed(0)+'%'+(j.speed?' '+j.speed:'')+(j.eta?' ETA '+j.eta:'')+el;
 }
 function renderJobs(js){
   const w=$('jobs');
@@ -846,7 +874,7 @@ function renderJobs(js){
     const st=jobLabel(j);
     return `<div class="job"><div class="top"><span class="nm">${j.title||j.url}</span>
       <span class="st">${st}</span></div>
-      <div class="bar ${bad?'err':''}"><i style="width:${bad?(j.status==='error'?100:cls):cls}%"></i></div>
+      <div class="bar ${bad?'err':''} ${j.phase&&j.status==='running'?'ind':''}"><i style="width:${bad?(j.status==='error'?100:cls):cls}%"></i></div>
       ${j.error?`<p class="note" style="color:var(--err)">${j.error}</p>`:''}
       <div style="display:flex;gap:8px;margin-top:6px">
       ${j.file?`<button class="ghost sm" onclick="reveal('${j.file.replace(/\\/g,'\\\\').replace(/'/g,"\\'")}')">Open folder</button>`:''}

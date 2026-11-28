@@ -80,6 +80,32 @@ def call(url, token=None, body=None, origin=None, timeout=300):
             return e.code, raw
 
 
+def parser_phases() -> dict:
+    """Feed the exact lines yt-dlp emits (captured from a real mp3 run) through Job.feed and
+    assert the phase transitions. Deterministic: no polling, no network, no timing."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import reel_grab
+
+    job = reel_grab.Job("t", "https://example.invalid/v",
+                        {"mode": "audio", "audio_format": "mp3"})
+    job.feed(r"[download] Destination: out\Title [id].m4a")
+    job.feed("[download]  42.3% of    9.21MiB at    1.28MiB/s ETA 00:05")
+    mid = job.pct
+    job.feed("[download] 100% of    9.21MiB in 00:00:03 at 2.35MiB/s")
+    job.feed(r"[ExtractAudio] Destination: out\Title [id].mp3")
+    got = {"mid_pct": mid, "phase_at_extract": job.phase, "pct_at_extract": job.pct,
+           "file": job.file}
+    job.feed("[MoveFiles] Moving file to the output directory")
+    got["phase_at_move"] = job.phase
+    ok_ = (abs(got["mid_pct"] - 42.3) < 0.15
+           and got["phase_at_extract"] == "extract"
+           and abs(got["pct_at_extract"] - 100.0) < 0.01
+           and got["file"].endswith(".mp3")
+           and got["phase_at_move"] == "post")
+    return {"ok": ok_, "detail": json.dumps(got)}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine-home", default=str(Path.home() / ".reel-grab"))
@@ -240,6 +266,16 @@ def main() -> int:
                 check(a.suffix == ".mp3" and a.exists(), "mp3 written", str(a))
                 check(a.stat().st_size > 100_000, "mp3 has content",
                       f"{a.stat().st_size / 1e6:.1f} MB")
+                # A 2-hour encode is minutes with no percentage; the phase is what tells the
+                # user it is working. Test the parser directly - a live poll can miss a short
+                # phase, which is a flaky test, not a code defect.
+                ph = parser_phases()
+                check(ph["ok"], "log parser exposes each post-download phase", ph["detail"])
+                check(str(final.get("phase")) in ("extract", "post", "merge"),
+                      "the finished audio job reports which phase it ended in",
+                      str(final.get("phase")))
+                check(isinstance(final.get("elapsed"), int),
+                      "job reports elapsed seconds", str(final.get("elapsed")))
         else:
             warn("audio mode", "skipped by flag")
 

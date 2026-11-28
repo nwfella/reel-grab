@@ -71,6 +71,19 @@ phase (`Downloading N format(s)` is folded into a single bar, so a video+audio m
 Filenames are `Title [videoId].ext`, so re-runs dedupe instead of colliding, and an mp3
 sits next to the mp4 rather than replacing it.
 
+**Long work is named, not silent.** yt-dlp prints no percentage while it resolves formats,
+extracts audio or merges streams, so a working job can look frozen for minutes. The row
+therefore names its phase and counts the seconds:
+
+```
+preparing… (resolving formats) · 12s   →   43% 2.1MiB/s ETA 00:07   →
+converting to mp3… · 3m 12s           →   finalising… · 1m 4s       →   done
+```
+
+While a phase is running the progress bar sweeps instead of sitting still. Scale to expect:
+a 24-minute video takes ~25s to resolve, and an mp3 encode runs at roughly 25x realtime — a
+2-hour video downloads in ~2 minutes and then spends ~5 minutes encoding.
+
 ## Security
 
 The server binds `127.0.0.1` only, and every request must satisfy three checks:

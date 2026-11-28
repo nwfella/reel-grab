@@ -232,8 +232,15 @@ async function main() {
       finishing: jobLabel({status:'running',pct:100,speed:'',eta:''}),
       running: jobLabel({status:'running',pct:42,speed:'1.2MiB/s',eta:'00:09'}),
       done: jobLabel({status:'done',pct:100}),
-      error: jobLabel({status:'error',pct:0})
+      error: jobLabel({status:'error',pct:0}),
+      extract: jobLabel({status:'running',pct:100,phase:'extract',afmt:'mp3',elapsed:312}),
+      merge: jobLabel({status:'running',pct:100,phase:'merge',elapsed:8}),
+      post: jobLabel({status:'running',pct:100,phase:'post',elapsed:3})
     })`));
+    check(/converting to mp3/.test(labels.extract) && /5m 12s/.test(labels.extract),
+      "a long mp3 encode names itself and shows elapsed time", labels.extract);
+    check(/merging/.test(labels.merge), "a merge names itself", labels.merge);
+    check(/finalising/.test(labels.post), "a post-process step names itself", labels.post);
     check(/preparing/.test(labels.preparing), "a 0% running job says it is preparing", labels.preparing);
     check(/finishing/.test(labels.finishing), "a 100% running job says it is finishing", labels.finishing);
     check(/^42%/.test(labels.running) && /1\.2MiB\/s/.test(labels.running),
@@ -394,6 +401,14 @@ async function main() {
       await cdp.eval(`(()=>{document.getElementById('modeAudio').click();
         document.getElementById('outdir').value=${JSON.stringify(OUT)};return true})()`);
       await cdp.eval("document.getElementById('dlBtn').onclick()", true);
+      /* sample the rendered row while it converts: the sweeping bar and the phase label must
+         actually appear on screen, not merely exist as a pure function */
+      await cdp.eval(`(()=>{window.__seen={ind:false,txt:[]};
+        const t=setInterval(()=>{const r=document.querySelector('.job');
+          if(r&&r.querySelector('.bar.ind')){window.__seen.ind=true;
+            const s=r.querySelector('.st').textContent.trim();
+            if(window.__seen.txt.indexOf(s)<0)window.__seen.txt.push(s);}},250);
+        setTimeout(()=>clearInterval(t),300000);return true})()`);
       /* Find THIS phase's row by its own artefact, not "the first row": after the video job
          the first row is already done, so waiting on it returns instantly and reads a stale
          mp4. Match the row whose reveal points at an .mp3. */
@@ -414,6 +429,10 @@ async function main() {
         bad("mp3 download through the UI produced an .mp3 row", `${e.message} | rows: ${st}`);
       }
       if (mp3) {
+        const seen = JSON.parse(await cdp.eval("JSON.stringify(window.__seen||{})"));
+        check(seen.ind && (seen.txt || []).some((t) => /converting/.test(t)),
+          "during the encode the bar sweeps and the row says converting",
+          JSON.stringify(seen));
         const m2 = mp3.reveal.match(/reveal\('(.+)'\)/);
         const f2 = m2 ? m2[1].replace(/\\\\/g, "\\") : "";
         check(mp3.status === "done", "audio-only job reached done", mp3.status);
