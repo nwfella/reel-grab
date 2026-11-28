@@ -226,6 +226,21 @@ async function main() {
     check(/mp3/i.test(modeAudio.btn), "primary button says what it will produce", modeAudio.btn);
     await cdp.eval("(()=>{document.getElementById('modeVideo').click();return true})()");
 
+    /* a job's label must describe the silence, not just show 0% */
+    const labels = JSON.parse(await cdp.eval(`JSON.stringify({
+      preparing: jobLabel({status:'running',pct:0,speed:'',eta:''}),
+      finishing: jobLabel({status:'running',pct:100,speed:'',eta:''}),
+      running: jobLabel({status:'running',pct:42,speed:'1.2MiB/s',eta:'00:09'}),
+      done: jobLabel({status:'done',pct:100}),
+      error: jobLabel({status:'error',pct:0})
+    })`));
+    check(/preparing/.test(labels.preparing), "a 0% running job says it is preparing", labels.preparing);
+    check(/finishing/.test(labels.finishing), "a 100% running job says it is finishing", labels.finishing);
+    check(/^42%/.test(labels.running) && /1\.2MiB\/s/.test(labels.running),
+      "a running job shows percent, speed and ETA", labels.running);
+    check(labels.done === "done" && labels.error === "error",
+      "terminal states read plainly", labels.done + "/" + labels.error);
+
     /* ---- responsive: no horizontal overflow ---- */
     for (const w of [390, 1024, 1500]) {
       await cdp.send("Emulation.setDeviceMetricsOverride", { width: w, height: 900, deviceScaleFactor: 1, mobile: false });
@@ -242,6 +257,15 @@ async function main() {
       bad("Fetch renders a probe card", "skipped: Fetch disabled | " + st);
     }
     await cdp.eval(`(()=>{document.getElementById('url').value=${JSON.stringify(CC_VIDEO)};document.getElementById('fetchBtn').click();return true})()`);
+    /* the button must count the seconds out loud, not freeze on "Fetching…" for 25s */
+    let ticked = "";
+    try {
+      await waitFor(() => cdp.eval("(()=>{const t=document.getElementById('fetchBtn').textContent.trim();return /^Fetching/.test(t) && /\\d+s$/.test(t);})()"),
+        15000, "the Fetch counter");
+      ticked = await cdp.eval("document.getElementById('fetchBtn').textContent.trim()");
+    } catch (e) { /* reported below */ }
+    check(/^Fetching/.test(ticked) && /\d+s$/.test(ticked),
+      "Fetch counts elapsed seconds instead of freezing", ticked);
     let probe = null;
     try {
       await waitFor(() => cdp.eval("!document.getElementById('probeCard').classList.contains('hidden')"), 120000, "the probe card to appear");

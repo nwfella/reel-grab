@@ -416,8 +416,9 @@ class Jobs:
                 "--newline", "--no-warnings", "--windows-filenames",
                 "--extractor-args", "youtube:fetch_pot=always",
                 "--concurrent-fragments", "4",
-                # PO-token-gated formats 403 intermittently; retry before giving up
-                "--retries", "5", "--fragment-retries", "5",
+                # PO-token-gated formats 403 intermittently; retry before giving up. A dead
+                # socket must fail fast instead of hanging the job forever.
+                "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "20",
                 "-P", str(outdir),
                 "-o", "%(title)s [%(id)s].%(ext)s"]
         ff = find_tool("ffmpeg")
@@ -506,9 +507,12 @@ def probe(url: str, engine: Engine) -> dict:
     env = dict(os.environ)
     env["SSL_CERT_FILE"] = ""
     env["PYTHONIOENCODING"] = "utf-8"
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, encoding="utf-8", errors="replace",
-                       timeout=300, env=env, creationflags=NO_WINDOW)
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=300, env=env, creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("yt-dlp did not finish resolving this URL within 300s")
     if p.returncode != 0:
         raise RuntimeError((p.stderr or "").strip().splitlines()[-1] if p.stderr else "probe failed")
     info = json.loads(p.stdout)
@@ -701,11 +705,18 @@ if(STANDALONE){
   BASE=(localStorage.getItem('rg_engine')||window.RG_BASE||'http://127.0.0.1:8730').replace(/\/+$/,'');
   TOKEN=TOKEN||localStorage.getItem('rg_token')||'';
 }
-const api=async(p,b)=>{const r=await fetch(BASE+p,{method:b?'POST':'GET',
-  headers:{'Content-Type':'application/json','X-ReelGrab-Token':TOKEN},
-  body:b?JSON.stringify(b):undefined});
-  const j=await r.json().catch(()=>({error:'bad response '+r.status}));
-  if(!r.ok||j.error)throw new Error(j.error||('HTTP '+r.status));return j;};
+const api=async(p,b,ms)=>{const ctl=new AbortController();
+  const to=ms?setTimeout(()=>ctl.abort(),ms):null;
+  try{
+    const r=await fetch(BASE+p,{method:b?'POST':'GET',
+      headers:{'Content-Type':'application/json','X-ReelGrab-Token':TOKEN},
+      body:b?JSON.stringify(b):undefined,signal:ctl.signal});
+    const j=await r.json().catch(()=>({error:'bad response '+r.status}));
+    if(!r.ok||j.error)throw new Error(j.error||('HTTP '+r.status));return j;
+  }catch(e){
+    if(e.name==='AbortError')throw new Error('no answer after '+Math.round(ms/1000)+'s - the engine may still be working, try again');
+    throw e;
+  }finally{if(to)clearTimeout(to);}};
 const $=id=>document.getElementById(id);
 let cur=null,busy=false;
 
@@ -768,10 +779,16 @@ $('fetchBtn').onclick=doFetch;
 $('url').addEventListener('keydown',e=>{if(e.key==='Enter')doFetch();});
 async function doFetch(){
   const url=$('url').value.trim();if(!url)return;
-  busy=true;$('fetchBtn').disabled=true;$('fetchBtn').textContent='Fetching\u2026';
+  busy=true;$('fetchBtn').disabled=true;
   $('err').textContent='';$('probeCard').classList.add('hidden');
-  try{cur=await api('/api/probe',{url});renderProbe(cur);}
+  /* Resolving a long video takes ~25s (yt-dlp enumerates every format and mints a PO
+     token). A frozen label reads as a hang, so count the seconds out loud. */
+  const t0=Date.now();
+  const tick=()=>{$('fetchBtn').textContent='Fetching\u2026 '+Math.round((Date.now()-t0)/1000)+'s';};
+  tick();const timer=setInterval(tick,1000);
+  try{cur=await api('/api/probe',{url},320000);renderProbe(cur);}
   catch(e){$('err').textContent=e.message;}
+  finally{clearInterval(timer);}
   busy=false;$('fetchBtn').textContent='Fetch';
 }
 function renderProbe(pr){
@@ -808,14 +825,25 @@ $('dlBtn').onclick=async()=>{
   catch(e){$('err').textContent=e.message;}
   finally{$('dlBtn').disabled=false;}
 };
+/* One place decides how a job reads. A job resolving formats sits at 0% with no speed for
+   ~20s; rendering that as "0%" is what made a working download look hung. */
+function jobLabel(j){
+  const p=Math.min(100,j.pct||0);
+  if(j.status==='done')return 'done';
+  if(j.status==='error')return 'error';
+  if(j.status==='canceled')return 'canceled';
+  if(j.status==='queued')return 'queued';
+  if(p<=0&&!j.speed)return 'preparing\u2026 (resolving formats)';
+  if(p>=100)return 'finishing\u2026 (muxing)';
+  return p.toFixed(0)+'%'+(j.speed?' '+j.speed:'')+(j.eta?' ETA '+j.eta:'');
+}
 function renderJobs(js){
   const w=$('jobs');
   if(!js.length){w.innerHTML='<p class="note">Nothing yet.</p>';return;}
   w.innerHTML=js.map(j=>{
     const cls=Math.min(100,j.pct||0);
     const bad=j.status==='error'||j.status==='canceled';
-    const st=j.status==='done'?'done':(j.status==='running'
-      ?`${cls.toFixed(0)}% ${j.speed||''} ${j.eta?'ETA '+j.eta:''}`:j.status);
+    const st=jobLabel(j);
     return `<div class="job"><div class="top"><span class="nm">${j.title||j.url}</span>
       <span class="st">${st}</span></div>
       <div class="bar ${bad?'err':''}"><i style="width:${bad?(j.status==='error'?100:cls):cls}%"></i></div>
